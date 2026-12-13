@@ -1,0 +1,17 @@
+# Byte-compiled files and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Runtime cache, generated wallpapers, and weekly rotation state
+cache/
+state.json
+
+# Secrets / local config
+.env
+
+# OS clutter
+.DS_Store
+Thumbs.db
