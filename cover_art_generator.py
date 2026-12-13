@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import sys
 import urllib.error
@@ -16,6 +17,9 @@ if platform.system() == "Windows":
 
 CACHE_DIR = Path("cache")
 CACHE_DIR.mkdir(exist_ok=True)
+LYRICS_CACHE_DIR = CACHE_DIR / "lyrics"
+LYRICS_CACHE_DIR.mkdir(exist_ok=True)
+
 STATE_FILE = Path("state.json")
 FALLBACK_COVER = Path(r"images\kanye-west.jpg")
 
@@ -56,6 +60,83 @@ def load_monospace_font(size):
     return ImageFont.load_default()
 
 
+def _sanitize_lyric_stream(raw_text, fallback_phrase):
+    """Cleans lyric text into a smooth, continuous character stream for rendering."""
+    if not raw_text or not raw_text.strip():
+        cleaned = fallback_phrase
+    else:
+        # Remove bracketed section headers like [Chorus] or [Verse 1]
+        cleaned = re.sub(r"\[[^\]]*\]", " ", raw_text)
+        # Replace newlines/tabs with a subtle separator so lines don't run into each other
+        cleaned = re.sub(r"[\r\n\t]+", " · ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) < 12:
+            cleaned = f"{cleaned} • {fallback_phrase}" if cleaned else fallback_phrase
+
+    # Ensure the stream loops cleanly with a bullet divider
+    stream = f"{cleaned} • "
+    while len(stream) < 4000:
+        stream += stream
+    return stream
+
+
+def fetch_lyrics_text(song_name, artist_name):
+    """Fetches plain lyrics from LRCLIB with local caching and title/artist fallback."""
+    fallback_phrase = f"{song_name.upper()} • {artist_name.upper()}"
+    cache_key = re.sub(r"[^a-z0-9]+", "_", f"{artist_name}_{song_name}".lower()).strip("_") or "track"
+    cache_file = LYRICS_CACHE_DIR / f"{cache_key}.txt"
+
+    if cache_file.exists():
+        cached = cache_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if cached:
+            return _sanitize_lyric_stream(cached, fallback_phrase)
+
+    headers = {"User-Agent": "ASCIIAlbumCover/1.1 (https://github.com/r0n3l34020/ascii-cover-art-wallpaper)"}
+
+    # 1. Exact lookup on LRCLIB
+    exact_params = urllib.parse.urlencode({
+        "artist_name": artist_name,
+        "track_name": song_name,
+    })
+    exact_url = f"https://lrclib.net/api/get?{exact_params}"
+
+    raw_lyrics = ""
+    try:
+        req = urllib.request.Request(exact_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not payload.get("instrumental"):
+                raw_lyrics = payload.get("plainLyrics") or ""
+                if not raw_lyrics and payload.get("syncedLyrics"):
+                    raw_lyrics = re.sub(r"\[\d{2}:\d{2}(?:\.\d{1,3})?\]", "", payload["syncedLyrics"])
+    except Exception:
+        raw_lyrics = ""
+
+    # 2. Fallback search if exact match missed
+    if not raw_lyrics:
+        search_params = urllib.parse.urlencode({"q": f"{song_name} {artist_name}"})
+        search_url = f"https://lrclib.net/api/search?{search_params}"
+        try:
+            req = urllib.request.Request(search_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                items = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(items, list) and items:
+                    for item in items:
+                        if not item.get("instrumental") and item.get("plainLyrics"):
+                            raw_lyrics = item["plainLyrics"]
+                            break
+        except Exception:
+            raw_lyrics = ""
+
+    if raw_lyrics.strip():
+        try:
+            cache_file.write_text(raw_lyrics.strip(), encoding="utf-8")
+        except OSError:
+            pass
+
+    return _sanitize_lyric_stream(raw_lyrics, fallback_phrase)
+
+
 def fetch_itunes_cover(song_name, artist_name, local_path, headers):
     """Searches the iTunes Store API for high-res cover art when a feed lacks one."""
     query = urllib.parse.urlencode({
@@ -84,7 +165,7 @@ def fetch_itunes_cover(song_name, artist_name, local_path, headers):
 
 def search_song_directly(song_query, artist_query=""):
     """Looks up a song/artist manually, downloads its cover to cache, and returns a song dict."""
-    headers = {"User-Agent": "ASCIIAlbumCover/1.0"}
+    headers = {"User-Agent": "ASCIIAlbumCover/1.1"}
     search_term = f"{song_query} {artist_query}".strip()
     query = urllib.parse.urlencode({
         "term": search_term,
@@ -141,7 +222,7 @@ def search_song_directly(song_query, artist_query=""):
 
 def fetch_weekly_tracks(username, limit=7):
     """Fetches weekly top tracks (or recent tracks fallback) from Libre.fm and caches covers."""
-    headers = {"User-Agent": f"ASCIIAlbumCover/1.0 (user:{username})"}
+    headers = {"User-Agent": f"ASCIIAlbumCover/1.1 (user:{username})"}
 
     def query_librefm(method, extra_params=None):
         query_dict = {
@@ -267,11 +348,8 @@ def get_todays_song(username, force_refresh=False):
     return tracks[idx]
 
 
-def generate_ascii_grid(image_path, max_cols=None, char_aspect_ratio=0.55, clean_mode=None):
-    """
-    Converts an image into a 2D grid of (char, (r, g, b)) cells and ANSI terminal lines.
-    Returning structured cells lets the image renderer draw exact RGB colors per character.
-    """
+def _prepare_enhanced_cover(image_path, max_cols=None, char_aspect_ratio=0.55):
+    """Resizes cover art to target character cells and applies adaptive contrast/brightness."""
     safe_path = Path(image_path) if Path(image_path).exists() else FALLBACK_COVER
 
     with Image.open(safe_path) as cover_art:
@@ -305,6 +383,20 @@ def generate_ascii_grid(image_path, max_cols=None, char_aspect_ratio=0.55, clean
     else:
         brightness_factor = 1.05
 
+    enhanced = ImageEnhance.Contrast(shrink).enhance(contrast_factor)
+    enhanced = ImageEnhance.Brightness(enhanced).enhance(brightness_factor)
+    return enhanced.convert("RGB"), enhanced.convert("L"), avg_brightness, contrast_spread
+
+
+def generate_ascii_grid(image_path, max_cols=None, char_aspect_ratio=0.55, clean_mode=None):
+    """
+    Converts an image into a 2D grid of (char, (r, g, b)) cells and ANSI terminal lines.
+    Returning structured cells lets the image renderer draw exact RGB colors per character.
+    """
+    rgb_image, gray_scale, avg_brightness, contrast_spread = _prepare_enhanced_cover(
+        image_path, max_cols=max_cols, char_aspect_ratio=char_aspect_ratio
+    )
+
     if clean_mode is None:
         clean_mode = not (avg_brightness < 95 or contrast_spread < 50)
 
@@ -314,11 +406,6 @@ def generate_ascii_grid(image_path, max_cols=None, char_aspect_ratio=0.55, clean
     else:
         char_list = DENSE_CHAR_LIST
         jitter_limit = 4 if contrast_spread < 50 else 0
-
-    enhanced = ImageEnhance.Contrast(shrink).enhance(contrast_factor)
-    enhanced = ImageEnhance.Brightness(enhanced).enhance(brightness_factor)
-    rgb_image = enhanced.convert("RGB")
-    gray_scale = enhanced.convert("L")
 
     width, height = gray_scale.size
     grid = []
@@ -343,6 +430,66 @@ def generate_ascii_grid(image_path, max_cols=None, char_aspect_ratio=0.55, clean
 
     return grid, "\n".join(ansi_lines)
 
+
+def generate_lyric_grid(image_path, lyrics_text, max_cols=None, char_aspect_ratio=0.55, clean_mode=None):
+    """
+    Renders cover art using the song's lyrics as the character stream, modulating
+    visibility and color brightness by each pixel's luminance so the cover art stays clear.
+    """
+    rgb_image, gray_scale, avg_brightness, contrast_spread = _prepare_enhanced_cover(
+        image_path, max_cols=max_cols, char_aspect_ratio=char_aspect_ratio
+    )
+
+    if clean_mode is None:
+        clean_mode = not (avg_brightness < 95 or contrast_spread < 50)
+
+    stream = lyrics_text if lyrics_text else "LYRICS • "
+    stream_len = len(stream)
+    cursor = 0
+
+    # In clean_mode, very dark shadows drop out to spaces so the subject pops crisply.
+    # In detailed mode, shadow thresholds are lower so subtle shapes stay visible.
+    shadow_cutoff = 24 if clean_mode else 12
+
+    width, height = gray_scale.size
+    grid = []
+    ansi_lines = []
+
+    for y in range(height):
+        row_cells = []
+        ansi_row = ""
+        for x in range(width):
+            brightness = gray_scale.getpixel((x, y))
+            r, g, b = rgb_image.getpixel((x, y))
+
+            raw_ch = stream[cursor % stream_len]
+            cursor += 1
+
+            # Replace spaces with a subtle dot in bright zones so highlights don't leave blank holes
+            if raw_ch == " ":
+                ch = "·" if brightness > 140 else " "
+            else:
+                ch = raw_ch
+
+            if brightness < shadow_cutoff or ch == " ":
+                row_cells.append((" ", (0, 0, 0)))
+                ansi_row += "\033[38;2;0;0;0m "
+            else:
+                # Boost vividness slightly for bright lyrics and temper dark midtones gently
+                luma_boost = min(1.35, max(0.55, 0.55 + (brightness / 255.0) * 0.75))
+                cr = min(255, int(r * luma_boost))
+                cg = min(255, int(g * luma_boost))
+                cb = min(255, int(b * luma_boost))
+                row_cells.append((ch, (cr, cg, cb)))
+                ansi_row += f"\033[38;2;{cr};{cg};{cb}m{ch}"
+
+        ansi_row += "\033[0m"
+        grid.append(row_cells)
+        ansi_lines.append(ansi_row)
+
+    return grid, "\n".join(ansi_lines)
+
+
 def cleanup_old_wallpapers(keep_path=None):
     """Temporary helper: deletes previously generated wallpaper files before writing a new one."""
     keep_resolved = Path(keep_path).resolve() if keep_path else None
@@ -353,40 +500,6 @@ def cleanup_old_wallpapers(keep_path=None):
             old_file.unlink()
         except OSError:
             pass
-
-def extract_gradient_colors(image_path):
-    """Picks two darkened accent colors from the cover so the background gradient complements it."""
-    safe_path = Path(image_path) if Path(image_path).exists() else FALLBACK_COVER
-    with Image.open(safe_path) as img:
-        small = img.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
-        pixels = list(small.getdata())
-
-    # Sort by brightness so we pick a moody dark tone and a slightly richer midtone
-    sorted_by_luma = sorted(pixels, key=lambda rgb: 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
-    darkest = sorted_by_luma[len(sorted_by_luma) // 6]
-    mid_high = sorted_by_luma[(len(sorted_by_luma) * 3) // 4]
-
-    c1 = tuple(max(8, min(55, int(channel * 0.25))) for channel in darkest)
-    c2 = tuple(max(14, min(95, int(channel * 0.45))) for channel in mid_high)
-    return c1, c2
-
-
-def create_gradient_background(width, height, top_left_rgb, bottom_right_rgb):
-    """Generates a smooth diagonal color gradient image."""
-    bg = Image.new("RGB", (width, height))
-    px = bg.load()
-    denom = max(1, width + height - 2)
-    r1, g1, b1 = top_left_rgb
-    r2, g2, b2 = bottom_right_rgb
-
-    for y in range(height):
-        for x in range(width):
-            t = (x + y) / denom
-            r = int(r1 + (r2 - r1) * t)
-            g = int(g1 + (g2 - g1) * t)
-            b = int(b1 + (b2 - b1) * t)
-            px[x, y] = (r, g, b)
-    return bg
 
 
 def make_vertical_label(text, font, fill_rgb, max_height):
@@ -403,7 +516,6 @@ def make_vertical_label(text, font, fill_rgb, max_height):
     strip_draw = ImageDraw.Draw(strip)
     strip_draw.text((8 - bbox[0], 8 - bbox[1]), text, font=font, fill=(*fill_rgb, 235))
 
-    # Rotate counter-clockwise so text reads upward along the right margin
     rotated = strip.rotate(90, expand=True)
 
     if rotated.height > max_height:
@@ -414,8 +526,16 @@ def make_vertical_label(text, font, fill_rgb, max_height):
     return rotated
 
 
-def render_wallpaper(song, output_path, width=WALLPAPER_WIDTH, height=WALLPAPER_HEIGHT, clean_mode=None):
-    """Renders cover-proportioned ASCII art centered on a black background with vertical side text."""
+def render_wallpaper(
+    song,
+    output_path,
+    width=WALLPAPER_WIDTH,
+    height=WALLPAPER_HEIGHT,
+    clean_mode=None,
+    render_mode="ascii",
+    lyrics_text=None,
+):
+    """Renders cover-proportioned ASCII or Lyric art centered on a black background with vertical side text."""
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 255))
 
     side_margin_w = int(width * 0.16)
@@ -437,12 +557,10 @@ def render_wallpaper(song, output_path, width=WALLPAPER_WIDTH, height=WALLPAPER_
         stats = ImageStat.Stat(cover_art.convert("L"))
         detail_spread = stats.stddev[0]
 
-    # Dynamic visual box size: slightly larger for high-detail/complex covers, clamped to margins
     detail_boost = max(0.88, min(1.12, 0.85 + (detail_spread / 180.0)))
     max_box_px = int(min(usable_w, usable_h) * detail_boost)
     max_box_px = max(160, min(max_box_px, usable_w, usable_h))
 
-    # Target visual width & height in pixels, preserving cover_ratio
     if cover_ratio >= 1.0:
         target_vis_h = max_box_px
         target_vis_w = max(80, int(target_vis_h / cover_ratio))
@@ -450,11 +568,9 @@ def render_wallpaper(song, output_path, width=WALLPAPER_WIDTH, height=WALLPAPER_
         target_vis_w = max_box_px
         target_vis_h = max(80, int(target_vis_w * cover_ratio))
 
-    # Convert pixel dimensions into character columns & rows using real cell_w and cell_h
     cols = max(24, target_vis_w // cell_w)
     rows = max(12, target_vis_h // cell_h)
 
-    # If rows * cell_h still exceeds usable_h, scale both cols and rows down evenly
     if rows * cell_h > usable_h:
         fit_scale = usable_h / max(1, rows * cell_h)
         cols = max(20, int(cols * fit_scale))
@@ -466,13 +582,22 @@ def render_wallpaper(song, output_path, width=WALLPAPER_WIDTH, height=WALLPAPER_
         resized_cover.save(temp_path)
 
     try:
-        # Pass char_aspect_ratio=1.0 because cols and rows already account for cell_w and cell_h
-        grid, _ = generate_ascii_grid(
-            temp_path,
-            max_cols=cols,
-            char_aspect_ratio=1.0,
-            clean_mode=clean_mode,
-        )
+        if render_mode == "lyrics":
+            resolved_lyrics = lyrics_text or fetch_lyrics_text(song["song_name"], song["artist_name"])
+            grid, _ = generate_lyric_grid(
+                temp_path,
+                lyrics_text=resolved_lyrics,
+                max_cols=cols,
+                char_aspect_ratio=1.0,
+                clean_mode=clean_mode,
+            )
+        else:
+            grid, _ = generate_ascii_grid(
+                temp_path,
+                max_cols=cols,
+                char_aspect_ratio=1.0,
+                clean_mode=clean_mode,
+            )
     finally:
         if temp_path.exists():
             temp_path.unlink()
@@ -498,7 +623,6 @@ def render_wallpaper(song, output_path, width=WALLPAPER_WIDTH, height=WALLPAPER_
 
     canvas = Image.alpha_composite(canvas, art_layer)
 
-    # Vertical song title and artist name along the right margin
     title_font = load_monospace_font(28)
     artist_font = load_monospace_font(20)
     right_space_x = start_x + art_w + 28
@@ -545,23 +669,31 @@ def set_desktop_wallpaper(image_path):
     return False
 
 
-def get_rotating_wallpaper_path():
-    """Alternates between two filenames so OS wallpaper caches don't ignore identical paths."""
-    day_slot = date.today().toordinal() % 2
-    return CACHE_DIR / f"daily_wallpaper_{day_slot}.png"
+def display_song(song, clean_mode=None, make_wallpaper=True, apply_wallpaper=True, render_mode="ascii"):
+    """Prints colored ASCII or Lyric art in the terminal and optionally updates the wallpaper."""
+    lyrics_text = None
+    if render_mode == "lyrics":
+        lyrics_text = fetch_lyrics_text(song["song_name"], song["artist_name"])
+        _, ansi_art = generate_lyric_grid(song["path"], lyrics_text=lyrics_text, clean_mode=clean_mode)
+        mode_label = "LYRICS MODE"
+    else:
+        _, ansi_art = generate_ascii_grid(song["path"], clean_mode=clean_mode)
+        mode_label = "ASCII MODE"
 
-
-def display_song(song, clean_mode=None, make_wallpaper=True, apply_wallpaper=True):
-    """Prints colored ASCII art in the terminal and optionally updates the wallpaper."""
-    _, ansi_art = generate_ascii_grid(song["path"], clean_mode=clean_mode)
     print(ansi_art)
-    print(f"\n{song['song_name']} - {song['artist_name']}")
+    print(f"\n{song['song_name']} - {song['artist_name']} [{mode_label}]")
     print("=" * 60)
 
     if make_wallpaper:
         wall_path = CACHE_DIR / "daily_wallpaper_0.png"
         cleanup_old_wallpapers(keep_path=wall_path)
-        saved = render_wallpaper(song, wall_path, clean_mode=clean_mode)
+        saved = render_wallpaper(
+            song,
+            wall_path,
+            clean_mode=clean_mode,
+            render_mode=render_mode,
+            lyrics_text=lyrics_text,
+        )
         print(f"Wallpaper rendered to: {saved}")
         if apply_wallpaper:
             try:
@@ -571,25 +703,39 @@ def display_song(song, clean_mode=None, make_wallpaper=True, apply_wallpaper=Tru
                 print(f"Could not apply desktop wallpaper automatically: {e}")
 
 
-def run_scheduled_mode(username="r0n3l", apply_wallpaper=True):
+def prompt_render_mode(default_mode="ascii"):
+    """Asks the user whether to render classic ASCII art or Lyrics art."""
+    prompt = "Render style: [1] Classic ASCII, [2] Lyrics Art (default: 1): " if default_mode == "ascii" else "Render style: [1] Classic ASCII, [2] Lyrics Art (default: 2): "
+    pick = input(prompt).strip().lower()
+    if pick in ("2", "l", "lyrics"):
+        return "lyrics"
+    if pick in ("1", "a", "ascii"):
+        return "ascii"
+    return default_mode
+
+
+def run_scheduled_mode(username="r0n3l", apply_wallpaper=True, render_mode="ascii"):
     """Non-interactive daily mode built for Task Scheduler / cron."""
     todays_song = get_todays_song(username, force_refresh=False)
-    display_song(todays_song, make_wallpaper=True, apply_wallpaper=apply_wallpaper)
+    display_song(todays_song, make_wallpaper=True, apply_wallpaper=apply_wallpaper, render_mode=render_mode)
 
 
 if __name__ == "__main__":
     LIBREFM_USER = "r0n3l"
 
-    # Safe testing flags:
+    # Flags:
     #   --auto-wallpaper : runs today's song non-interactively and sets wallpaper
     #   --no-set         : generates the PNG wallpaper in cache/ without changing your live desktop
+    #   --lyrics         : defaults to Lyrics Mode
     args = set(sys.argv[1:])
+    cli_mode = "lyrics" if "--lyrics" in args else "ascii"
+
     if "--auto-wallpaper" in args:
-        run_scheduled_mode(LIBREFM_USER, apply_wallpaper="--no-set" not in args)
+        run_scheduled_mode(LIBREFM_USER, apply_wallpaper="--no-set" not in args, render_mode=cli_mode)
         sys.exit(0)
 
     while True:
-        print("\n=== ASCII Album Cover Generator ===")
+        print("\n=== ASCII & Lyric Album Cover Generator ===")
         print("1. Today's Pick from My Weekly Top Played (Libre.fm)")
         print("2. Search for Any Song")
         print("Q. Quit")
@@ -605,8 +751,14 @@ if __name__ == "__main__":
             if refresh_ask in ("b", "back"):
                 continue
 
+            selected_mode = prompt_render_mode(default_mode=cli_mode)
             todays_song = get_todays_song(LIBREFM_USER, force_refresh=(refresh_ask == "y"))
-            display_song(todays_song, make_wallpaper=True, apply_wallpaper="--no-set" not in args)
+            display_song(
+                todays_song,
+                make_wallpaper=True,
+                apply_wallpaper="--no-set" not in args,
+                render_mode=selected_mode,
+            )
 
         elif choice == "2":
             while True:
@@ -621,14 +773,22 @@ if __name__ == "__main__":
                 if artist_query.lower() in ("b", "back"):
                     continue
 
-                confirm = input(f"Search for '{song_query}' by '{artist_query or 'Any Artist'}'? (Y/n, or 'b' to retype): ").strip().lower()
+                selected_mode = prompt_render_mode(default_mode=cli_mode)
+                confirm = input(
+                    f"Search for '{song_query}' by '{artist_query or 'Any Artist'}' in {selected_mode.upper()} mode? (Y/n, or 'b' to retype): "
+                ).strip().lower()
                 if confirm in ("n", "no", "b", "back"):
                     continue
 
                 print(f"\nSearching for '{song_query}'...")
                 found_song = search_song_directly(song_query, artist_query)
                 if found_song:
-                    display_song(found_song, make_wallpaper=True, apply_wallpaper="--no-set" not in args)
+                    display_song(
+                        found_song,
+                        make_wallpaper=True,
+                        apply_wallpaper="--no-set" not in args,
+                        render_mode=selected_mode,
+                    )
                     break
                 else:
                     retry = input("Try searching again? (Y/n): ").strip().lower()
